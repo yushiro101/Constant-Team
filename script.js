@@ -892,25 +892,101 @@ function transitionPanels(update) {
   Array.prototype.forEach.call(document.querySelectorAll('input[autocomplete="username"], input[autocomplete="given-name"], input[autocomplete="family-name"]'), function (input) {
     input.addEventListener("input", function () { capitalizeFirstLetter(input); });
   });
-  function load(k, d) { try { var v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch (e) { return d; } }
-  function save(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch (e) { return false; } }
-  var users = load("cr_users", []), members = load("cr_members", []), progressRecords = load("cr_progress", []), raceEvents = load("cr_events", []), me = null, editId = null, photo = "", mode = "in", fails = 0, lockUntil = 0, guestView = false, passwordResetAccount = null;
+  var users = [], members = [], progressRecords = [], raceEvents = [], me = null, editId = null, photo = "", mode = "in", guestView = false, passwordResetAccount = null, hasClearPin = false;
   var presenceKey = "", presenceOwner = "";
-  if (!Array.isArray(progressRecords)) progressRecords = [];
-  if (!Array.isArray(raceEvents)) raceEvents = [];
-  var roleMigrationError = "", demotedLegacyAdmin = false;
-  users.forEach(function (u) {
-    if (u.role === "admin" && u.separateAdmin !== true) { u.role = "member"; demotedLegacyAdmin = true; }
-  });
-  if (demotedLegacyAdmin && !save("cr_users", users)) roleMigrationError = "Could not update saved account roles on this device.";
-  try { me = sessionStorage.getItem("cr_me"); } catch (e) { }
-  var enc = new TextEncoder();
-  function b64(b) { return btoa(String.fromCharCode.apply(null, new Uint8Array(b))); }
-  function salt() { var a = new Uint8Array(16); crypto.getRandomValues(a); return b64(a); }
-  function hash(txt, s) {
-    return crypto.subtle.importKey("raw", enc.encode(txt), "PBKDF2", false, ["deriveBits"]).then(function (k) {
-      return crypto.subtle.deriveBits({ name: "PBKDF2", salt: enc.encode(s), iterations: 100000, hash: "SHA-256" }, k, 256);
-    }).then(b64);
+  var SESSION_KEY = "cr_session";
+  function readToken() { try { return localStorage.getItem(SESSION_KEY) || ""; } catch (e) { return ""; } }
+  function writeToken(token) {
+    try {
+      if (token) localStorage.setItem(SESSION_KEY, token);
+      else localStorage.removeItem(SESSION_KEY);
+    } catch (e) { }
+  }
+  function api(path, body) {
+    var headers = { "Content-Type": "application/json" }, token = readToken();
+    if (token) headers.Authorization = "Bearer " + token;
+    return fetch("/api/" + path, {
+      method: body ? "POST" : "GET", headers: headers, cache: "no-store",
+      body: body ? JSON.stringify(body) : undefined
+    }).then(function (response) {
+      return response.json().catch(function () { return {}; }).then(function (data) {
+        if (!response.ok) {
+          var error = new Error(data.error || "The server could not complete that request. Try again.");
+          error.status = response.status;
+          throw error;
+        }
+        return data;
+      });
+    }, function () {
+      throw new Error("Could not reach the server. Check your connection and try again.");
+    });
+  }
+  var syncNotice = document.createElement("p");
+  syncNotice.className = "sync-notice";
+  syncNotice.setAttribute("role", "alert");
+  syncNotice.hidden = true;
+  document.body.appendChild(syncNotice);
+  var syncNoticeTimer = 0;
+  function reportSyncError(message) {
+    syncNotice.textContent = message;
+    syncNotice.hidden = false;
+    window.clearTimeout(syncNoticeTimer);
+    syncNoticeTimer = window.setTimeout(function () { syncNotice.hidden = true; }, 8000);
+  }
+  var syncedOwners = { cr_members: {}, cr_progress: {}, cr_events: {} }, saveQueue = Promise.resolve();
+  function groupByOwner(list) {
+    var groups = {};
+    (list || []).forEach(function (item) {
+      if (!item || typeof item.owner !== "string") return;
+      (groups[item.owner] = groups[item.owner] || []).push(item);
+    });
+    return groups;
+  }
+  function ownerSnapshot(list) {
+    var groups = groupByOwner(list), snapshot = {};
+    Object.keys(groups).forEach(function (owner) { snapshot[owner] = JSON.stringify(groups[owner]); });
+    return snapshot;
+  }
+  function save(collection, list) {
+    if (!syncedOwners[collection]) return false;
+    var groups = groupByOwner(list), previous = syncedOwners[collection], next = {}, changes = {}, changed = false;
+    Object.keys(groups).forEach(function (owner) {
+      next[owner] = JSON.stringify(groups[owner]);
+      if (next[owner] !== previous[owner]) { changes[owner] = JSON.parse(next[owner]); changed = true; }
+    });
+    Object.keys(previous).forEach(function (owner) {
+      if (!(owner in next)) { changes[owner] = []; changed = true; }
+    });
+    if (!changed) return true;
+    syncedOwners[collection] = next;
+    saveQueue = saveQueue.then(function () {
+      return api("save", { collection: collection, changes: changes }).catch(function (error) {
+        reportSyncError("Your latest change was not saved: " + error.message);
+        return refreshState();
+      });
+    });
+    return true;
+  }
+  function applyState(data) {
+    users = Array.isArray(data.users) ? data.users : [];
+    members = Array.isArray(data.members) ? data.members : [];
+    progressRecords = Array.isArray(data.progress) ? data.progress : [];
+    raceEvents = Array.isArray(data.events) ? data.events : [];
+    hasClearPin = data.hasClearPin === true;
+    me = data.me || null;
+    if (!me) writeToken("");
+    syncedOwners = { cr_members: ownerSnapshot(members), cr_progress: ownerSnapshot(progressRecords), cr_events: ownerSnapshot(raceEvents) };
+  }
+  function refreshState() {
+    return api("state").then(function (data) {
+      applyState(data);
+      if (editId && !members.some(function (member) { return member.id === editId; })) stopEdit();
+      var account = who();
+      if (account) ensureMemberProfile(account);
+      render();
+    }).catch(function (error) {
+      reportSyncError("Could not load team data: " + error.message);
+    });
   }
   function who() { return users.filter(function (u) { return u.u === me; })[0] || null; }
   function isAdmin(u) { return !!u && u.role === "admin" && u.separateAdmin === true; }
@@ -1409,19 +1485,12 @@ function transitionPanels(update) {
     var password = $("adminResetPassword").value;
     if (password.length < 6) return msg("adminPasswordResetErr", "Use at least 6 characters for the new password.");
     if (password !== $("adminResetPasswordConfirm").value) return msg("adminPasswordResetErr", "The passwords do not match.");
-    var passwordSalt = salt();
-    hash(password, passwordSalt).then(function (passwordHash) {
-      var updatedTarget = Object.assign({}, target, { s1: passwordSalt, h1: passwordHash });
-      var nextUsers = users.map(function (account) {
-        return account.u === target.u ? updatedTarget : account;
-      });
-      if (!save("cr_users", nextUsers)) return msg("adminPasswordResetErr", "Could not save the new password on this device.");
-      users = nextUsers;
+    api("admin", { action: "reset-password", username: target.u, password: password }).then(function () {
       $("adminPasswordResetDialog").close();
       $("adminAccountStatus").textContent = "Password updated. Share the new password with the member; their existing PIN is still required.";
       $("adminAccountStatus").hidden = false;
-    }).catch(function () {
-      msg("adminPasswordResetErr", "Could not secure the new password. Try again.");
+    }).catch(function (error) {
+      msg("adminPasswordResetErr", error.message);
     });
   });
 
@@ -1471,19 +1540,14 @@ function transitionPanels(update) {
       return msg("adminDashboardErr", "This coach request is no longer available.");
     }
     if (!approved && !window.confirm("Reject the coach request from " + (account.display || account.u) + "? Their account will remain a member.")) return;
-    var previousRole = account.role, previousStatus = account.approvalStatus;
-    account.role = approved ? "coach" : "member";
-    account.approvalStatus = approved ? "approved" : "rejected";
-    if (!save("cr_users", users)) {
-      account.role = previousRole;
-      account.approvalStatus = previousStatus;
-      return msg("adminDashboardErr", "Could not save this account decision on this device.");
-    }
-    render();
-    $("adminAccountStatus").textContent = approved
-      ? (account.display || account.u) + " is now approved as a coach."
-      : (account.display || account.u) + "'s coach request was rejected; their member account remains active.";
-    $("adminAccountStatus").hidden = false;
+    api("admin", { action: "review-coach", username: account.u, approved: approved }).then(refreshState).then(function () {
+      $("adminAccountStatus").textContent = approved
+        ? (account.display || account.u) + " is now approved as a coach."
+        : (account.display || account.u) + "'s coach request was rejected; their member account remains active.";
+      $("adminAccountStatus").hidden = false;
+    }).catch(function (error) {
+      msg("adminDashboardErr", error.message);
+    });
   }
 
   function showTeammateDetails(member) {
@@ -1669,8 +1733,8 @@ function transitionPanels(update) {
     $("adminCoachRequestsNote").hidden = !admin;
     msg("adminDashboardErr", "");
     msg("adminClearErr", "");
-    $("adminClearPinStatus").textContent = load("cr_clear_pin", null)
-      ? "A clear PIN is saved on this browser. You can replace it above."
+    $("adminClearPinStatus").textContent = hasClearPin
+      ? "A clear PIN is saved. You can replace it above."
       : "Set a PIN before using Clear all data.";
     if (u) {
       $("whoami").textContent = "Signed in as " + (u.display || u.u) + " (" + (admin ? "Admin" : u.role === "coach" ? "Coach" : "Member") + ")";
@@ -1736,26 +1800,9 @@ function transitionPanels(update) {
         remove.type = "button";
         remove.addEventListener("click", function () {
           if (!confirm("Remove account " + (account.display || account.u) + " and their profile, training data, and event results?")) return;
-          var nextUsers = users.filter(function (item) { return item.u !== account.u; });
-          var nextMembers = members.filter(function (item) { return item.owner !== account.u; });
-          var nextProgress = progressRecords.filter(function (record) { return record.owner !== account.u; });
-          var nextEvents = raceEvents.filter(function (record) { return record.owner !== account.u; });
-          if (!save("cr_users", nextUsers)) return msg("adminDashboardErr", "Could not save account changes on this device.");
-          if (!save("cr_members", nextMembers)) {
-            if (!save("cr_users", users)) return msg("adminDashboardErr", "Could not save account changes or restore the account list. Reload and verify saved data.");
-            return msg("adminDashboardErr", "Could not save account changes on this device.");
-          }
-          if (!save("cr_progress", nextProgress)) {
-            var usersRestored = save("cr_users", users), membersRestored = save("cr_members", members);
-            if (!usersRestored || !membersRestored) return msg("adminDashboardErr", "Could not save account changes or restore all account data. Reload and verify saved data.");
-            return msg("adminDashboardErr", "Could not save account progress changes on this device.");
-          }
-          if (!save("cr_events", nextEvents)) {
-            var restoredUsers = save("cr_users", users), restoredMembers = save("cr_members", members), restoredProgress = save("cr_progress", progressRecords);
-            if (!restoredUsers || !restoredMembers || !restoredProgress) return msg("adminDashboardErr", "Could not remove the account or restore all saved data. Reload and verify saved data.");
-            return msg("adminDashboardErr", "Could not save event result changes on this device.");
-          }
-          users = nextUsers; members = nextMembers; progressRecords = nextProgress; raceEvents = nextEvents; render();
+          api("admin", { action: "remove-account", username: account.u }).then(refreshState).catch(function (error) {
+            msg("adminDashboardErr", error.message);
+          });
         });
         actionGroup.appendChild(remove);
         actions.appendChild(actionGroup);
@@ -1809,24 +1856,19 @@ function transitionPanels(update) {
     $("aStatus").hidden = true;
   });
   refreshPinField();
-  function done(u) {
-    me = u; guestView = false; try { sessionStorage.setItem("cr_me", u); } catch (e) { }
-    var profileSaved = ensureMemberProfile(who());
+  function done(token) {
+    writeToken(token); guestView = false;
     ["aFirstName", "aLastName", "aUser", "aPass", "aPass2", "aPin", "adminSetupPass", "adminSetupPass2"].forEach(function (i) { $(i).value = ""; });
     $("aRequestedRole").value = "member";
     $("aStatus").hidden = true;
-    refreshPinField();
-    if (isAdmin(who())) setAdminPanel("overview");
-    render();
-    if (!profileSaved) msg("mErr", "Could not create your team profile on this device. Free browser storage, then sign in again.");
+    return refreshState().then(function () {
+      refreshPinField();
+      if (isAdmin(who())) { setAdminPanel("overview"); render(); }
+    });
   }
-  function failLogin(id) {
-    if (++fails >= 5) { lockUntil = Date.now() + 30000; fails = 0; return msg(id, "Too many tries. Wait 30 seconds."); }
-    msg(id, "Wrong username or password.");
-  }
+  function setBusy(button, busy) { if (button) button.disabled = busy; }
   $("adminSetupForm").addEventListener("submit", function (e) {
     e.preventDefault(); msg("adminSetupErr", "");
-    if (!window.crypto || !crypto.subtle) return msg("adminSetupErr", "This browser can\u2019t secure logins here. Open the site over https.");
     if (hasAdmin()) return msg("adminSetupErr", "An administrator account has already been set up.");
     var display = $("adminSetupUser").value.trim(), u = display.toLowerCase();
     var pw = $("adminSetupPass").value;
@@ -1834,20 +1876,20 @@ function transitionPanels(update) {
     if (pw.length < 8) return msg("adminSetupErr", "Admin password must be at least 8 characters.");
     if (pw !== $("adminSetupPass2").value) return msg("adminSetupErr", "Passwords do not match.");
     if (users.some(function (x) { return x.u === u; })) return msg("adminSetupErr", "That username is already in use.");
-    var s1 = salt();
-    hash(pw, s1).then(function (h) {
-      var admin = { u: u, display: display, s1: s1, h1: h, role: "admin", separateAdmin: true };
-      admin.createdAt = Date.now();
-      users.push(admin);
-      if (!save("cr_users", users)) { users.pop(); return msg("adminSetupErr", "Could not save on this device (storage is blocked or full)."); }
-      done(u);
-    });
+    var setupButton = e.submitter || this.querySelector('button[type="submit"]');
+    setBusy(setupButton, true);
+    api("auth", { action: "admin-setup", username: display, password: pw }).then(function (result) {
+      return done(result.token);
+    }).catch(function (error) {
+      msg("adminSetupErr", error.message);
+      if (error.status === 409) refreshState();
+    }).then(function () { setBusy(setupButton, false); });
   });
   $("authForm").addEventListener("submit", function (e) {
     e.preventDefault(); msg("aErr", "");
-    if (!window.crypto || !crypto.subtle) return msg("aErr", "This browser can\u2019t secure logins here. Open the site over https.");
     var username = $("aUser").value.trim(), u = username.toLowerCase(), pw = $("aPass").value, pin = $("aPin").value.trim();
     var rec = users.filter(function (x) { return x.u === u; })[0];
+    var authButton = $("aBtn");
     if (mode === "up") {
       var firstName = $("aFirstName").value.trim(), lastName = $("aLastName").value.trim();
       var requestedRole = $("aRequestedRole").value === "coach" ? "coach" : "member";
@@ -1859,42 +1901,42 @@ function transitionPanels(update) {
       if (!/^\d{4,6}$/.test(pin)) return msg("aErr", "PIN must be 4 to 6 digits.");
       if (pw !== $("aPass2").value) return msg("aErr", "Passwords do not match.");
       if (rec) return msg("aErr", "That username is taken.");
-      var s1 = salt(), s2 = salt();
-      Promise.all([hash(pw, s1), hash(pin, s2)]).then(function (h) {
-        var nu = {
-          u: u, display: display, s1: s1, h1: h[0], s2: s2, h2: h[1],
-          role: "member", requestedRole: requestedRole === "coach" ? "coach" : null,
-          approvalStatus: requestedRole === "coach" ? "pending" : null, createdAt: Date.now()
-        };
-        users.push(nu); if (!save("cr_users", users)) { users.pop(); return msg("aErr", "Could not save on this device (storage is blocked or full)."); }
-        if (requestedRole === "coach") {
+      setBusy(authButton, true);
+      api("auth", {
+        action: "signup", username: u, firstName: firstName, lastName: lastName,
+        password: pw, pin: pin, requestedRole: requestedRole
+      }).then(function (result) {
+        if (result.pendingCoach) {
           ["aFirstName", "aLastName", "aUser", "aPass", "aPass2", "aPin"].forEach(function (i) { $(i).value = ""; });
           $("aRequestedRole").value = "member";
           setMode("in");
           $("aStatus").textContent = "Your account is ready with member access. Your coach request is waiting for admin approval.";
           $("aStatus").hidden = false;
-          return;
+          return refreshState();
         }
-        done(u);
-      });
+        return done(result.token);
+      }).catch(function (error) {
+        msg("aErr", error.message);
+      }).then(function () { setBusy(authButton, false); });
     } else {
-      if (Date.now() < lockUntil) return msg("aErr", "Too many tries. Wait " + Math.ceil((lockUntil - Date.now()) / 1000) + " seconds.");
-      if (!rec) return failLogin("aErr");
-      if (isAdmin(rec)) {
-        return hash(pw, rec.s1).then(function (h) {
-          if (h === rec.h1) { fails = 0; done(u); }
-          else failLogin("aErr");
-        });
+      if (!rec || !isAdmin(rec)) {
+        if (!validUsername(u) || !/^\d{4,6}$/.test(pin)) return msg("aErr", "Wrong username or password.");
       }
-      if (!validUsername(u) || !/^\d{4,6}$/.test(pin)) return failLogin("aErr");
-      Promise.all([hash(pw, rec.s1), hash(pin, rec.s2)]).then(function (h) { if (h[0] === rec.h1 && h[1] === rec.h2) { fails = 0; done(u); } else failLogin("aErr"); });
+      setBusy(authButton, true);
+      api("auth", { action: "login", username: u, password: pw, pin: pin }).then(function (result) {
+        return done(result.token);
+      }).catch(function (error) {
+        msg("aErr", error.message);
+      }).then(function () { setBusy(authButton, false); });
     }
   });
   function signOut() {
     var finishSignOut = function () {
-      me = null; guestView = false;
-      try { sessionStorage.removeItem("cr_me"); } catch (e) { }
+      api("auth", { action: "logout" }).catch(function () { });
+      writeToken("");
+      me = null; guestView = false; hasClearPin = false;
       stopEdit(); setMode("in"); render();
+      refreshState();
     };
     window.dispatchEvent(new CustomEvent("cr:request-plan-navigation", { detail: { continue: finishSignOut } }));
   }
@@ -2089,63 +2131,32 @@ function transitionPanels(update) {
     e.preventDefault();
     msg("adminClearErr", "");
     if (!isAdmin(who())) return msg("adminClearErr", "Only the administrator can set the clear PIN.");
-    if (!window.crypto || !crypto.subtle) return msg("adminClearErr", "This browser cannot securely save a PIN. Open the site over HTTPS.");
     var pin = $("adminClearPin").value.trim();
     if (!/^\d{4}$/.test(pin)) return msg("adminClearErr", "Enter exactly 4 digits for the clear PIN.");
     if (pin !== $("adminClearPinConfirm").value.trim()) return msg("adminClearErr", "The PIN entries do not match.");
-    var pinSalt = salt();
-    hash(pin, pinSalt).then(function (pinHash) {
-      if (!save("cr_clear_pin", { s: pinSalt, h: pinHash })) return msg("adminClearErr", "Could not save the clear PIN on this device.");
+    api("admin", { action: "set-clear-pin", pin: pin }).then(function () {
+      hasClearPin = true;
       $("adminClearPin").value = "";
       $("adminClearPinConfirm").value = "";
-      $("adminClearPinStatus").textContent = "Clear PIN saved on this browser. Enter it to confirm a clear.";
-    }).catch(function () {
-      msg("adminClearErr", "Could not secure the clear PIN. Try again.");
+      $("adminClearPinStatus").textContent = "Clear PIN saved. Enter it to confirm a clear.";
+    }).catch(function (error) {
+      msg("adminClearErr", error.message);
     });
   });
   $("adminClearAll").addEventListener("click", function () {
     msg("adminClearErr", "");
     if (!isAdmin(who())) return msg("adminClearErr", "Only the administrator can clear data.");
-    var pinRecord = load("cr_clear_pin", null);
-    if (!pinRecord || typeof pinRecord.s !== "string" || typeof pinRecord.h !== "string") {
-      return msg("adminClearErr", "Set a 4-digit clear PIN before clearing data.");
-    }
-    if (!window.crypto || !crypto.subtle) return msg("adminClearErr", "This browser cannot verify the PIN. Open the site over HTTPS.");
+    if (!hasClearPin) return msg("adminClearErr", "Set a 4-digit clear PIN before clearing data.");
     var enteredPin = window.prompt("Enter your 4-digit clear PIN to continue.");
     if (enteredPin === null) return;
     if (!/^\d{4}$/.test(enteredPin)) return msg("adminClearErr", "Enter exactly 4 digits.");
-    hash(enteredPin, pinRecord.s).then(function (pinHash) {
-      if (pinHash !== pinRecord.h) return msg("adminClearErr", "That clear PIN is incorrect. No data was changed.");
-      if (!window.confirm("Permanently remove every member account, team profile, training plan, and event result? Your admin account and clear PIN will stay.")) return;
-      var currentAdmin = who(), nextUsers = users.filter(isAdmin);
-      if (!currentAdmin || !nextUsers.some(function (account) { return account.u === currentAdmin.u; })) {
-        return msg("adminClearErr", "Could not verify the current admin account. No data was changed.");
-      }
-      var previousMembers = members, previousProgress = progressRecords, previousEvents = raceEvents;
-      if (!save("cr_members", [])) return msg("adminClearErr", "Could not clear team profiles on this device.");
-      if (!save("cr_progress", [])) {
-        if (!save("cr_members", previousMembers)) return msg("adminClearErr", "Could not clear progress or restore team profiles. Reload and check saved data.");
-        return msg("adminClearErr", "Could not clear training progress. No data was cleared.");
-      }
-      if (!save("cr_events", [])) {
-        var membersRestoredFromEvents = save("cr_members", previousMembers), progressRestoredFromEvents = save("cr_progress", previousProgress);
-        if (!membersRestoredFromEvents || !progressRestoredFromEvents) return msg("adminClearErr", "Could not clear event results or restore all team data. Reload and check saved data.");
-        return msg("adminClearErr", "Could not clear event results. No data was cleared.");
-      }
-      if (!save("cr_users", nextUsers)) {
-        var membersRestored = save("cr_members", previousMembers), progressRestored = save("cr_progress", previousProgress), eventsRestored = save("cr_events", previousEvents);
-        if (!membersRestored || !progressRestored || !eventsRestored) return msg("adminClearErr", "Could not save accounts or restore all team data. Reload and check saved data.");
-        return msg("adminClearErr", "Could not save the account changes. No data was cleared.");
-      }
-      users = nextUsers;
-      members = [];
-      progressRecords = [];
-      raceEvents = [];
+    if (!window.confirm("Permanently remove every member account, team profile, training plan, and event result? Your admin account and clear PIN will stay.")) return;
+    api("admin", { action: "clear-all", pin: enteredPin }).then(refreshState).then(function () {
       setAdminPanel("overview");
       render();
       $("adminClearPinStatus").textContent = "Member accounts, team profiles, training plans, and event results cleared. Your admin account and clear PIN remain.";
-    }).catch(function () {
-      msg("adminClearErr", "Could not verify the clear PIN. No data was changed.");
+    }).catch(function (error) {
+      msg("adminClearErr", error.message);
     });
   });
 
@@ -2206,8 +2217,6 @@ function transitionPanels(update) {
     }
     stopEdit(); render();
   });
-  var restoredUser = who(), restoredProfileSaved = !restoredUser || ensureMemberProfile(restoredUser);
   render();
-  if (!restoredProfileSaved) msg("mErr", "Could not create your team profile on this device. Free browser storage, then sign in again.");
-  if (roleMigrationError) msg("adminSetupErr", roleMigrationError);
+  refreshState();
 })();
